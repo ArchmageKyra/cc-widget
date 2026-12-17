@@ -233,7 +233,9 @@ html {
     border-left: 1px solid var(--bdr);
 }
 .drawer-inner {
-    width: 20rem;
+    /* Fixed (not 100%) so contents don't reflow while the drawer's width
+       animates; follows --drawer-w minus the 1px border-left. */
+    width: calc(var(--drawer-w) - 1px);
     flex: 1;
     flex-shrink: 0;
     overflow-y: auto;

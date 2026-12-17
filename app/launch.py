@@ -30,9 +30,10 @@ if os.environ.get("XDG_SESSION_TYPE") == "wayland":
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("WebKit2", "4.1")
 
-from gi.repository import Gdk, GLib, Gtk, WebKit2
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, WebKit2
 
 
 # ============================================================================
@@ -197,6 +198,103 @@ def _eval_js(javascript: str) -> None:
 
     if webview is not None:
         webview.evaluate_javascript(javascript, -1, None, None)
+
+
+# ============================================================================
+# Wallpaper palette (GNOME)
+# ============================================================================
+
+def _wallpaper_path():
+    """Path of the current GNOME wallpaper, or None if it can't be read."""
+
+    source = Gio.SettingsSchemaSource.get_default()
+    if source is None or source.lookup("org.gnome.desktop.background", True) is None:
+        return None
+
+    background = Gio.Settings.new("org.gnome.desktop.background")
+    dark = False
+    if source.lookup("org.gnome.desktop.interface", True) is not None:
+        scheme = Gio.Settings.new("org.gnome.desktop.interface")
+        dark = scheme.get_string("color-scheme") == "prefer-dark"
+
+    keys = ["picture-uri-dark", "picture-uri"] if dark else ["picture-uri", "picture-uri-dark"]
+    for key in keys:
+        uri = background.get_string(key)
+        if uri:
+            return Gio.File.new_for_uri(uri).get_path()
+    return None
+
+
+def _extract_palette(path: str, count: int = 8):
+    """Dominant colours of an image as [(hex, share), ...], most common first.
+
+    Buckets a 64px thumbnail into 4-bit-per-channel cells, then greedily merges
+    cells into clusters at least 48 apart in RGB so near-identical shades of one
+    colour don't crowd out the rest.
+    """
+
+    pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, 64, 64, True)
+    data = pixbuf.get_pixels()
+    width, height = pixbuf.get_width(), pixbuf.get_height()
+    stride, channels = pixbuf.get_rowstride(), pixbuf.get_n_channels()
+
+    cells = {}
+    for row in range(height):
+        base = row * stride
+        for col in range(width):
+            i = base + col * channels
+            r, g, b = data[i], data[i + 1], data[i + 2]
+            cell = cells.setdefault((r >> 4, g >> 4, b >> 4), [0, 0, 0, 0])
+            cell[0] += 1
+            cell[1] += r
+            cell[2] += g
+            cell[3] += b
+
+    clusters = []  # [pop, r_sum, g_sum, b_sum]
+    for pop, rs, gs, bs in sorted(cells.values(), reverse=True):
+        r, g, b = rs / pop, gs / pop, bs / pop
+        for cluster in clusters:
+            cr = cluster[1] / cluster[0]
+            cg = cluster[2] / cluster[0]
+            cb = cluster[3] / cluster[0]
+            if (r - cr) ** 2 + (g - cg) ** 2 + (b - cb) ** 2 < 48 ** 2:
+                cluster[0] += pop
+                cluster[1] += rs
+                cluster[2] += gs
+                cluster[3] += bs
+                break
+        else:
+            clusters.append([pop, rs, gs, bs])
+
+    total = sum(c[0] for c in clusters) or 1
+    clusters.sort(reverse=True)
+    return [
+        (
+            "#%02x%02x%02x" % (round(c[1] / c[0]), round(c[2] / c[0]), round(c[3] / c[0])),
+            round(c[0] / total, 4),
+        )
+        for c in clusters[:count]
+    ]
+
+
+def _send_wallpaper_palette() -> None:
+    """Worker thread: read the wallpaper, then hand the palette (or an error) to JS."""
+
+    try:
+        path = _wallpaper_path()
+        if not path or not os.path.isfile(path):
+            result = {"error": "Couldn't find the desktop wallpaper (GNOME only; slideshow and dynamic wallpapers aren't supported)."}
+        else:
+            result = {"palette": _extract_palette(path)}
+    except Exception as exc:
+        result = {"error": f"Couldn't read the wallpaper: {exc}"}
+
+    GLib.idle_add(
+        lambda: _eval_js(
+            f"if(window.onWallpaperPalette)window.onWallpaperPalette({json.dumps(result)})"
+        )
+        or False
+    )
 
 
 # Name the process so desktop tools don't show "launch.py".
@@ -476,6 +574,14 @@ def on_message(_manager, result) -> None:
         except Exception as exc:
             print("Anchor error:", exc)
 
+        return
+
+    # ------------------------------------------------------------------------
+    # Wallpaper palette
+    # ------------------------------------------------------------------------
+
+    if message == "wallpaper-palette":
+        threading.Thread(target=_send_wallpaper_palette, daemon=True).start()
         return
 
     # ------------------------------------------------------------------------

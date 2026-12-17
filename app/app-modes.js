@@ -494,6 +494,7 @@ function exitDemoMode() {
 let _tbSync = null;
 let _tbGenerateCSS = null;
 let _tbSetVar = null;
+let _tbSetMany = null;
 
 function initThemeBuilder() {
   if (document.getElementById("drawer")._wired) return;
@@ -717,6 +718,13 @@ function initThemeBuilder() {
     syncUIFromBv();
     liveApply();
   };
+  // Same, for several vars at once (wallpaper theme).
+  _tbSetMany = function (vars) {
+    syncBuilderFromActive();
+    Object.assign(bv, vars);
+    syncUIFromBv();
+    liveApply();
+  };
 
   syncBuilderFromActive();
 }
@@ -743,6 +751,104 @@ function _applyThemeChoice(key) {
   applyTheme(key);
   if (_tbSync) _tbSync();
 }
+
+// ── Wallpaper theme ─────────────────────────────────────────────
+// Turns launch.py's dominant colours, [[hex, share], …] most common first,
+// into builder vars. The dominant colour tints a dark bg, and the most vivid,
+// hue-spread colours become the six card accents, padded with golden-angle
+// hues if the wallpaper is dull. Warn ramp and radius are left alone, so
+// severity still escalates monotonically. Text and accents are pushed to
+// pass contrast against the new bg.
+function _themeFromPalette(palette) {
+  const clusters = palette.map(([hex, share]) => {
+    const [h, s, l] = hexToHsl(hex);
+    return { h, s, l, share };
+  });
+  const base = clusters[0];
+  const bgH = base.h;
+  const bg = hslToHex(bgH, Math.min(0.38, Math.max(0.1, base.s * 0.8)), 0.08);
+
+  const hueGap = (a, b) => {
+    const d = Math.abs(a - b) % 360;
+    return Math.min(d, 360 - d);
+  };
+  const picked = clusters
+    .filter((c) => c.s >= 0.2 && c.l > 0.12 && c.l < 0.95)
+    .sort((a, b) => b.s * Math.sqrt(b.share) - a.s * Math.sqrt(a.share))
+    .reduce((out, c) => {
+      if (out.length < 6 && out.every((p) => hueGap(p.h, c.h) >= 28))
+        out.push({ h: c.h, s: c.s });
+      return out;
+    }, []);
+  const start = picked[0]?.h ?? bgH;
+  for (let k = 1; picked.length < 6 && k < 40; k++) {
+    const h = (start + 137.5 * k) % 360;
+    if (picked.every((p) => hueGap(p.h, h) >= 28)) picked.push({ h, s: 0.7 });
+  }
+
+  const vars = { "--bg": bg };
+  ["--cpu", "--gpu", "--fan", "--ssd", "--ram", "--net"].forEach((v, i) => {
+    const { h, s } = picked[i];
+    vars[v] = fitContrast(hslToHex(h, Math.min(0.85, Math.max(0.55, s)), 0.66), bg);
+  });
+  vars["--txt"] = fitContrast(hslToHex(bgH, 0.3, 0.94), bg, 7);
+  vars["--txt-dim"] = fitContrast(hslToHex(bgH, 0.18, 0.66), bg);
+  vars["--txt-muted"] = hslToHex(bgH, 0.18, 0.3);
+  vars["--hot"] = fitContrast(hslToHex(0, 0.85, 0.68), bg);
+  return vars;
+}
+
+// Built-in theme whose bg and accents sit closest to the wallpaper's own
+// colours: each palette colour (weighted by its share of the image) is
+// matched to the nearest theme colour in Lab. Scored on the raw wallpaper,
+// not the tuned theme, so dull wallpapers still land on a sensible base.
+function _nearestThemeKey(palette) {
+  const lab = (hex) => {
+    const [r, g, b] = hexToRgb(hex).map((c) => {
+      c /= 255;
+      return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    });
+    const f = (t) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
+    const x = f((0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047);
+    const y = f(0.2126 * r + 0.7152 * g + 0.0722 * b);
+    const z = f((0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883);
+    return [116 * y - 16, 500 * (x - y), 200 * (y - z)];
+  };
+  const dE = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+  const wall = palette.map(([hex, share]) => [lab(hex), share]);
+
+  let best = null,
+    bestScore = Infinity;
+  for (const [key, theme] of Object.entries(THEMES)) {
+    const colours = ["--bg", "--cpu", "--gpu", "--fan", "--ssd", "--ram", "--net"]
+      .map((n) => theme.css.match(new RegExp(n + "\\s*:\\s*(#[0-9a-fA-F]{6})"))?.[1])
+      .filter(Boolean)
+      .map(lab);
+    if (!colours.length) continue;
+    const score = wall.reduce(
+      (sum, [w, share]) => sum + share * Math.min(...colours.map((c) => dE(w, c))),
+      0,
+    );
+    if (score < bestScore) [best, bestScore] = [key, score];
+  }
+  return best;
+}
+
+window.onWallpaperPalette = function (res) {
+  document.getElementById("btn-theme-wallpaper")?.classList.remove("on");
+  if (!res || res.error || !res.palette?.length) {
+    alert(res?.error || "Couldn't read the wallpaper.");
+    return;
+  }
+  if (!_tbSetMany) return;
+  _dev("themeChosen");
+  // Base on the nearest built-in theme (warn ramp, fonts, radius), then
+  // retint its colours to the wallpaper.
+  const vars = _themeFromPalette(res.palette);
+  _applyThemeChoice(_nearestThemeKey(res.palette));
+  _tbSetMany(vars);
+  document.getElementById("theme-editor-inline")?.classList.remove("hide");
+};
 
 function _randomThemeKey() {
   const keys = Object.keys(THEMES);
@@ -949,6 +1055,13 @@ function initThemeScreen() {
     );
   tokInput.addEventListener("input", syncTokenFlash);
   syncTokenFlash();
+
+  const wallpaperBtn = document.getElementById("btn-theme-wallpaper");
+  if (wallpaperBtn)
+    wallpaperBtn.onclick = () => {
+      wallpaperBtn.classList.add("on");
+      gtksend("wallpaper-palette");
+    };
 
   const shuffleBtn = document.getElementById("btn-theme-shuffle");
   if (shuffleBtn)
